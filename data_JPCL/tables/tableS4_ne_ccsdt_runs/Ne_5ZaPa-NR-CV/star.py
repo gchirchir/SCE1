@@ -13,11 +13,10 @@ Batch optimization over SYSTEM_BASIS with dynamic reference value lookup.
 
 T_ZP / W'inf dispatch:
 
-  Nel == 1  ->  0.0 exactly
+  Nel == 1  ->  0.0 exactly          (no e-e interaction; prevents NaN in W_inf)
   Nel == 2  ->  exact analytical     (compute_tzp_nel2)
-  Nel >= 3  ->  Hessian of the full SCE potential E_pot (SI Eq. S23),
-                compute_tzp_epot; 3 rotations + manifold tangent projected
-                out, all 3N-4 modes kept, prefactor 1/4
+  Nel >= 3  ->  Hessian of the full SCE potential E_pot, SI Eq. S23
+                (compute_tzp_epot; all 3N-4 modes, prefactor 1/4)
 
 Paper-only PC4 model printed alongside SCE result for every system:
   W_inf_PC4  = A int d^3r rho^(4/3) F0(s)
@@ -643,108 +642,96 @@ def compute_tzp_nel2(density, result=None, N_grid: int = 4001) -> float:
     return val
 
 # -----------------------------------------------------------------------------
-# W'inf FROM THE HESSIAN OF THE FULL SCE POTENTIAL ENERGY  (Eq. S23)
+# W'inf FROM THE HESSIAN OF THE FULL SCE POTENTIAL ENERGY  (SI Eq. S23)
 #
 #   E_pot(r_1..r_N) = Vee(r_1..r_N) + sum_i v_ext(|r_i|),   v_ext = -v_SCE
 #
-# v_ext is never needed in closed form, only v_ext'(f_i) and v_ext''(f_i) at
-# the SCE radii, and both follow from the SCE equilibrium itself:
-#
-#   force balance       v_ext'(f_i)  = -dVee/df_i                      (1)
-#   along the manifold  v_ext''(f_i) = -(S f')_i / f'_i                (2)
+# Only v_ext'(f_i) and v_ext''(f_i) at the SCE radii are needed; both follow
+# from the SCE equilibrium itself:
+#   force balance        v_ext'(f_i)  = -dVee/df_i                      (1)
+#   along the manifold   v_ext''(f_i) = -(S f')_i / f'_i                (2)
 #       S  = H_rr - H_rW H_WW^-1 H_Wr  (Schur complement, reduced coords)
-#       f' = d f / dNe  (co-motion derivatives, res.df)
-#   (2) is d/dNe of (1) with dW/dNe = -H_WW^-1 H_Wr f' (implicit function
-#   theorem for the angular minimum, the same as jaxsce optimize.d2Vee).
-#
-# The 3N x 3N CARTESIAN Hessian (unit electron mass, so no metric is needed):
+#       f' = derivative of the co-motion functions along the grid (res.df)
+#   (2) is the derivative of (1) along the co-motion path, with
+#   dW = -H_WW^-1 H_Wr df from the angular stationarity condition.
+# 3N x 3N Cartesian Hessian (unit electron mass, no metric needed):
 #   H = d2Vee/dR2 + blockdiag_i[ v''(f_i) u_i u_i^T + v'(f_i)/f_i (1 - u_i u_i^T) ]
-#   u_i = r_i/|r_i|.
-# Exact zero modes, projected out explicitly instead of a fitted skip table:
-#   3 global rotations (2 if the configuration is collinear, N = 2)
-#   1 tangent of the SCE manifold   t = dR/dNe
-# omega_mu = sqrt(eigenvalues of the projected Hessian), all remaining modes.
-#
-#   W'inf = 1/(4N) int n(r) sum_mu omega_mu d3r = 1/4 int_cell sum_mu omega_mu dNe
-#   (PRA convention, SI Eq. S29; the 1/2 PRL value is also printed).
+# Exact zero modes projected out: 3 global rotations (2 if collinear) and the
+# tangent of the SCE manifold t = dR/dgrid.  All remaining 3N-4 modes kept.
+#   W'inf = 1/(4N) int n(r) sum_mu omega_mu d3r      (SI Eq. S29, prefactor 1/4)
+#         = 1/4 int_{N_e in [1,2]} sum_mu omega_mu dN_e
+#         = 1/4 int_{r(N_e=1)}^{r(N_e=2)} 4 pi r^2 n(r) sum_mu omega_mu dr
 # -----------------------------------------------------------------------------
 def _epot_point(coordinates, f, angles, df, Nel):
     """Cartesian E_pot Hessian eigenvalues and diagnostics at one grid point."""
+    import jax
+    jax.config.update("jax_enable_x64", True)
+    import jax.numpy as _jnp
     from jax import grad, jacfwd, hessian
+    from scipy.linalg import null_space
     from jaxsce.coordinates_3d import Vee_cartesian
 
-    f = jnp.asarray(f, dtype=jnp.float64)
-    angles = jnp.asarray(angles, dtype=jnp.float64)
+    f = _jnp.asarray(f, dtype=_jnp.float64)
+    angles = _jnp.asarray(angles, dtype=_jnp.float64)
     df = np.asarray(df, dtype=float)
-    nA = angles.shape[0]
 
-    # reduced-coordinate blocks of Vee (exactly the ones the old code used)
-    g_r = np.asarray(coordinates.Vee_grad_radials(angles, f))            # dVee/df_i
-    g_a = np.asarray(coordinates.Vee_grad_angles(angles, f))             # ~0 at minimum
+    # reduced-coordinate blocks of Vee
+    g_r = np.asarray(coordinates.Vee_grad_radials(angles, f))             # dVee/df_i
     H_aa = np.asarray(coordinates.Vee_hessian_angles(angles, f))
     H_rr = np.asarray(coordinates.Vee_hessian_radials(angles, f))
     H_ar = np.asarray(coordinates.Vee_hessian_angles_radials(angles, f))  # (nA, N)
     H_aa = 0.5 * (H_aa + H_aa.T)
     H_rr = 0.5 * (H_rr + H_rr.T)
 
-    # dW/dNe and Schur complement
+    # dW along the grid and Schur complement
     H_aa_inv = np.linalg.pinv(H_aa, rcond=1e-12)
-    dang = -H_aa_inv @ (H_ar @ df)                                         # (nA,)
+    dang = -H_aa_inv @ (H_ar @ df)
     S = H_rr - H_ar.T @ H_aa_inv @ H_ar
-    v1 = -g_r                                                              # (1)
-    v2 = -(S @ df) / df                                                    # (2)
+    v1 = -g_r                                                               # (1)
+    v2 = -(S @ df) / df                                                     # (2)
 
-    # Cartesian geometry
-    X = coordinates.cartesian_coordinates(f, angles)                       # (N, 3)
-    Xf = jnp.reshape(X, (-1,))
-    HV = np.asarray(hessian(lambda x: Vee_cartesian(jnp.reshape(x, (Nel, 3))))(Xf))
-    gV = np.asarray(grad(lambda x: Vee_cartesian(jnp.reshape(x, (Nel, 3))))(Xf))
+    # Cartesian Hessian of E_pot
+    X = coordinates.cartesian_coordinates(f, angles)                        # (N, 3)
+    Xf = _jnp.reshape(X, (-1,))
+    vee_flat = lambda x: Vee_cartesian(_jnp.reshape(x, (Nel, 3)))
+    H = np.asarray(hessian(vee_flat)(Xf)).copy()
+    gE = np.asarray(grad(vee_flat)(Xf)).copy()
     Xn = np.asarray(X)
-    H = HV.copy()
     for i in range(Nel):
         s = float(np.linalg.norm(Xn[i]))
         u = Xn[i] / s
         P = np.outer(u, u)
         H[3*i:3*i+3, 3*i:3*i+3] += v2[i] * P + (v1[i] / s) * (np.eye(3) - P)
+        gE[3*i:3*i+3] += v1[i] * u
     H = 0.5 * (H + H.T)
+    grad_res = float(np.max(np.abs(gE)))          # equilibrium check (~0)
 
-    # equilibrium check: Cartesian gradient of E_pot must vanish
-    gE = gV.copy()
-    for i in range(Nel):
-        gE[3*i:3*i+3] += v1[i] * Xn[i] / np.linalg.norm(Xn[i])
-    grad_res = float(np.max(np.abs(gE)))
-
-    # exact zero modes: rotations and the manifold tangent
+    # exact zero modes: rotations + manifold tangent
     zero_vecs = []
     for axis in np.eye(3):
         rot = np.cross(axis[None, :], Xn).reshape(-1)
         if np.linalg.norm(rot) > 1e-10:
             zero_vecs.append(rot)
     J = np.asarray(jacfwd(
-        lambda q: jnp.reshape(coordinates.cartesian_coordinates(q[:Nel], q[Nel:]), (-1,))
-    )(jnp.concatenate((f, angles))))
-    tangent = J @ np.concatenate((df, dang))
-    zero_vecs.append(tangent)
-    Z = np.array(zero_vecs).T
-    Q, R = np.linalg.qr(Z)
+        lambda q: _jnp.reshape(coordinates.cartesian_coordinates(q[:Nel], q[Nel:]), (-1,))
+    )(_jnp.concatenate((f, angles))))
+    zero_vecs.append(J @ np.concatenate((df, dang)))
+    Q, R = np.linalg.qr(np.array(zero_vecs).T)
     keep = np.abs(np.diag(R)) > 1e-10 * np.max(np.abs(np.diag(R)))
     Q = Q[:, keep]
-    zero_res = float(np.max(np.linalg.norm(H @ Q, axis=0)))   # should be ~0
-    from scipy.linalg import null_space
-    B = null_space(Q.T)                               # basis of the complement
-    ev = np.linalg.eigvalsh(B.T @ H @ B)              # 3N - n_zero physical modes
+    zero_res = float(np.max(np.linalg.norm(H @ Q, axis=0)))   # check (~0)
+    B = null_space(Q.T)
+    ev = np.linalg.eigvalsh(B.T @ H @ B)                       # 3N - n_zero modes
     return ev, Q.shape[1], grad_res, zero_res, v1, v2
 
 
 def compute_tzp_epot(res, verbose_every: int = 100):
-    """W'inf from the full E_pot Hessian (see block comment above)."""
+    """W'inf (PRA, prefactor 1/4) from the Hessian of the full E_pot."""
     from scipy.integrate import simpson, trapezoid
-    coordinates = res.opt.coordinates if hasattr(res, "opt") else res.coordinates
+    coordinates = res.opt.coordinates
+    grid = str(getattr(res.opt, "grid", "Ne"))
     Nel = int(res.f.shape[1])
     N_end = int(res.angles.shape[0])
-    if str(getattr(res.opt, "grid", "Ne")) != "Ne":
-        raise ValueError("compute_tzp_epot implemented for the Ne grid only")
-    x = np.asarray(res.Ne[:N_end], dtype=float)
     osum = np.zeros(N_end)
     n_phys = np.zeros(N_end, dtype=int)
     n_neg = 0; min_neg = 0.0; n_skip_pts = 0
@@ -772,22 +759,28 @@ def compute_tzp_epot(res, verbose_every: int = 100):
         n_zero_set.add(nz)
         max_grad = max(max_grad, gres); max_zero = max(max_zero, zres)
         if verbose_every and k % verbose_every == 0:
-            print(f"  [EPOT] idx={k:5d} Ne={x[k]:.5f} f={np.round(f_k,4)} "
-                  f"v'={np.round(v1,5)} v''={np.round(v2,5)} "
-                  f"omega^2={np.round(ev,5)}", flush=True)
-    I_simp = float(simpson(osum, x=x)); I_trap = float(trapezoid(osum, x=x))
-    print(f"  [EPOT] Nel={Nel} points={N_end} skipped={n_skip_pts} "
+            print(f"  [EPOT] idx={k:5d} f={np.round(f_k, 4)} "
+                  f"v'={np.round(v1, 5)} v''={np.round(v2, 5)} "
+                  f"omega^2={np.round(ev, 5)}", flush=True)
+    if grid == "Ne":
+        x = np.asarray(res.Ne[:N_end], dtype=float)
+        y = osum
+    elif grid == "r":
+        x = np.asarray(res.r[:N_end], dtype=float)
+        y = 4.0 * np.pi * x**2 * np.asarray(res.rho[:N_end], dtype=float) * osum
+    else:
+        raise ValueError(f"Unknown grid type '{grid}'")
+    I_simp = float(simpson(y, x=x)); I_trap = float(trapezoid(y, x=x))
+    print(f"  [EPOT] Nel={Nel} grid={grid} points={N_end} skipped={n_skip_pts} "
           f"zero modes projected={sorted(n_zero_set)} "
           f"physical modes={sorted(set(n_phys[n_phys > 0].tolist()))}", flush=True)
     print(f"  [EPOT] max |grad E_pot| = {max_grad:.2e}   "
           f"max |H q_zero| = {max_zero:.2e}", flush=True)
     print(f"  [EPOT] points with negative eigenvalues: {n_neg} "
           f"(most negative {min_neg:.3e})", flush=True)
-    print(f"  [EPOT] int sum(omega) dNe : simpson={I_simp:.10f} trapezoid={I_trap:.10f}", flush=True)
+    print(f"  [EPOT] integral: simpson={I_simp:.10f} trapezoid={I_trap:.10f}", flush=True)
     print(f"  [EPOT] W'inf (PRA, 1/4) = {0.25 * I_simp:.10f}", flush=True)
-    print(f"  [EPOT] W'inf (PRL, 1/2) = {0.50 * I_simp:.10f}", flush=True)
     return 0.25 * I_simp
-
 
 def compute_tzp_from_result(result, density, nel: int) -> float:
     from jaxsce.optimize import AngularOptimizationResult
@@ -801,11 +794,13 @@ def compute_tzp_from_result(result, density, nel: int) -> float:
 
     res = (AngularOptimizationResult.to_numpy(result)
            if isinstance(result, AngularOptimizationResult) else result)
-    print(f"  [T_ZP] Nel={nel} -> full E_pot Hessian (Eq. S23), PRA 1/4", flush=True)
+
+    print(f"  [T_ZP] Nel={nel} -> full E_pot Hessian (Eq. S23)", flush=True)
     val = compute_tzp_epot(res)
     if math.isfinite(val) and val > 0:
         return val
-    print("  [T_ZP] WARNING: Hessian gave non-positive/NaN -> NaN", flush=True)
+    print("  [T_ZP] WARNING: Hessian gave non-positive/NaN -> NaN",
+          flush=True)
     return float("nan")
 
 # -----------------------------------------------------------------------------
@@ -1285,8 +1280,7 @@ def run_system(atom, charge, spin, basis, density_type, args):
         print(f"  [T_ZP] FAILED: {type(exc).__name__}: {exc}", flush=True)
         T_ZP_prl = float("nan")
 
-    # compute_tzp_epot already applies the 1/4 (PRA) prefactor of SI Eq. S29,
-    # so the former "legacy = PRL/2" value is the same number.
+    # compute_tzp_epot already applies the 1/4 prefactor of SI Eq. S29
     T_ZP_legacy = T_ZP_prl
 
     # -- integrals & W_inf ----------------------------------------------------

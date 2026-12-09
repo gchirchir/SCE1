@@ -896,15 +896,6 @@ def best_winf_fixed(U, integrals, extrapolated):
 # -----------------------------------------------------------------------------
 # T_ZP / W'inf COMPUTATION
 # -----------------------------------------------------------------------------
-_NEL_ZERO_MODES: dict = {
-    3: 0, 5: 7, 6: 9, 7: 11, 8: 13, 9: 15, 10: 17, 11: 19, 12: 21,
-    13: 23, 14: 25, 15: 27, 16: 29, 17: 31, 18: 33, 20: 37, 30: 57, 36: 69, 54: 105,
-}
-_NEL_ZERO_MODES_DEFAULT = 8
-
-def _n_skip_for_nel(nel: int) -> int:
-    return _NEL_ZERO_MODES.get(nel, _NEL_ZERO_MODES_DEFAULT)
-
 class _TruncatedResult:
     _TRUNC = frozenset(("angles", "f", "df", "d2f", "r", "Ne",
                         "rho", "drho", "d2rho", "Vee", "dVee", "d2Vee"))
@@ -923,20 +914,6 @@ class _TruncatedResult:
 
     def __setattr__(self, name, value):
         setattr(self._res, name, value)
-
-def _integrate_omega(res, omega_sums: np.ndarray, integrator: str = "simpson") -> float:
-    from scipy.integrate import simpson as _simp, trapezoid as _trap
-    N = omega_sums.shape[0]
-    if res.opt.grid == "r":
-        x = np.asarray(res.r[:N], dtype=float)
-        y = (4.0 * np.pi * x**2 * np.asarray(res.rho[:N], dtype=float) * omega_sums)
-    elif res.opt.grid == "Ne":
-        x = np.asarray(res.Ne[:N], dtype=float)
-        y = omega_sums
-    else:
-        raise ValueError(f"Unknown grid type '{res.opt.grid}'")
-    integral = _trap(y, x=x) if integrator == "trapezoid" else _simp(y, x=x)
-    return 0.5 * float(integral)
 
 def compute_tzp_nel1() -> float:
     print("  [T_ZP] Nel=1 -> T_ZP = 0.0 (no e-e interaction)", flush=True)
@@ -999,68 +976,146 @@ def compute_tzp_nel2(density, result=None, N_grid: int = 4001) -> float:
     print(f"  [T_ZP] Nel=2 analytical W'inf = {val:.10f}", flush=True)
     return val
 
-def compute_tzp_for_planar(result, density=None) -> float:
-    res = result
+# -----------------------------------------------------------------------------
+# W'inf FROM THE HESSIAN OF THE FULL SCE POTENTIAL ENERGY  (SI Eq. S23)
+#
+#   E_pot(r_1..r_N) = Vee(r_1..r_N) + sum_i v_ext(|r_i|),   v_ext = -v_SCE
+#
+# Only v_ext'(f_i) and v_ext''(f_i) at the SCE radii are needed; both follow
+# from the SCE equilibrium itself:
+#   force balance        v_ext'(f_i)  = -dVee/df_i                      (1)
+#   along the manifold   v_ext''(f_i) = -(S f')_i / f'_i                (2)
+#       S  = H_rr - H_rW H_WW^-1 H_Wr  (Schur complement, reduced coords)
+#       f' = derivative of the co-motion functions along the grid (res.df)
+#   (2) is the derivative of (1) along the co-motion path, with
+#   dW = -H_WW^-1 H_Wr df from the angular stationarity condition.
+# 3N x 3N Cartesian Hessian (unit electron mass, no metric needed):
+#   H = d2Vee/dR2 + blockdiag_i[ v''(f_i) u_i u_i^T + v'(f_i)/f_i (1 - u_i u_i^T) ]
+# Exact zero modes projected out: 3 global rotations (2 if collinear) and the
+# tangent of the SCE manifold t = dR/dgrid.  All remaining 3N-4 modes kept.
+#   W'inf = 1/(4N) int n(r) sum_mu omega_mu d3r      (SI Eq. S29, prefactor 1/4)
+#         = 1/4 int_{N_e in [1,2]} sum_mu omega_mu dN_e
+#         = 1/4 int_{r(N_e=1)}^{r(N_e=2)} 4 pi r^2 n(r) sum_mu omega_mu dr
+# -----------------------------------------------------------------------------
+def _epot_point(coordinates, f, angles, df, Nel):
+    """Cartesian E_pot Hessian eigenvalues and diagnostics at one grid point."""
+    import jax
+    jax.config.update("jax_enable_x64", True)
+    import jax.numpy as _jnp
+    from jax import grad, jacfwd, hessian
+    from scipy.linalg import null_space
+    from jaxsce.coordinates_3d import Vee_cartesian
 
-    Nel = res.f.shape[1]
+    f = _jnp.asarray(f, dtype=_jnp.float64)
+    angles = _jnp.asarray(angles, dtype=_jnp.float64)
+    df = np.asarray(df, dtype=float)
+
+    # reduced-coordinate blocks of Vee
+    g_r = np.asarray(coordinates.Vee_grad_radials(angles, f))             # dVee/df_i
+    H_aa = np.asarray(coordinates.Vee_hessian_angles(angles, f))
+    H_rr = np.asarray(coordinates.Vee_hessian_radials(angles, f))
+    H_ar = np.asarray(coordinates.Vee_hessian_angles_radials(angles, f))  # (nA, N)
+    H_aa = 0.5 * (H_aa + H_aa.T)
+    H_rr = 0.5 * (H_rr + H_rr.T)
+
+    # dW along the grid and Schur complement
+    H_aa_inv = np.linalg.pinv(H_aa, rcond=1e-12)
+    dang = -H_aa_inv @ (H_ar @ df)
+    S = H_rr - H_ar.T @ H_aa_inv @ H_ar
+    v1 = -g_r                                                               # (1)
+    v2 = -(S @ df) / df                                                     # (2)
+
+    # Cartesian Hessian of E_pot
+    X = coordinates.cartesian_coordinates(f, angles)                        # (N, 3)
+    Xf = _jnp.reshape(X, (-1,))
+    vee_flat = lambda x: Vee_cartesian(_jnp.reshape(x, (Nel, 3)))
+    H = np.asarray(hessian(vee_flat)(Xf)).copy()
+    gE = np.asarray(grad(vee_flat)(Xf)).copy()
+    Xn = np.asarray(X)
+    for i in range(Nel):
+        s = float(np.linalg.norm(Xn[i]))
+        u = Xn[i] / s
+        P = np.outer(u, u)
+        H[3*i:3*i+3, 3*i:3*i+3] += v2[i] * P + (v1[i] / s) * (np.eye(3) - P)
+        gE[3*i:3*i+3] += v1[i] * u
+    H = 0.5 * (H + H.T)
+    grad_res = float(np.max(np.abs(gE)))          # equilibrium check (~0)
+
+    # exact zero modes: rotations + manifold tangent
+    zero_vecs = []
+    for axis in np.eye(3):
+        rot = np.cross(axis[None, :], Xn).reshape(-1)
+        if np.linalg.norm(rot) > 1e-10:
+            zero_vecs.append(rot)
+    J = np.asarray(jacfwd(
+        lambda q: _jnp.reshape(coordinates.cartesian_coordinates(q[:Nel], q[Nel:]), (-1,))
+    )(_jnp.concatenate((f, angles))))
+    zero_vecs.append(J @ np.concatenate((df, dang)))
+    Q, R = np.linalg.qr(np.array(zero_vecs).T)
+    keep = np.abs(np.diag(R)) > 1e-10 * np.max(np.abs(np.diag(R)))
+    Q = Q[:, keep]
+    zero_res = float(np.max(np.linalg.norm(H @ Q, axis=0)))   # check (~0)
+    B = null_space(Q.T)
+    ev = np.linalg.eigvalsh(B.T @ H @ B)                       # 3N - n_zero modes
+    return ev, Q.shape[1], grad_res, zero_res, v1, v2
+
+
+def compute_tzp_epot(res, verbose_every: int = 100):
+    """W'inf (PRA, prefactor 1/4) from the Hessian of the full E_pot."""
+    from scipy.integrate import simpson, trapezoid
     coordinates = res.opt.coordinates
-    N_grid_end = res.angles.shape[0]
-    n_angles = res.angles.shape[1]
-    has_radials = (hasattr(coordinates, "Vee_hessian_radials") and
-                   hasattr(coordinates, "Vee_hessian_angles_radials"))
-    n_radials = Nel - 1 if has_radials else 0
-    n_dof = n_angles + n_radials
-    n_zero = 3
-    n_vib = max(n_dof - n_zero, 1)
-
-    omega_sums = np.zeros(N_grid_end)
-    for idx in range(N_grid_end):
+    grid = str(getattr(res.opt, "grid", "Ne"))
+    Nel = int(res.f.shape[1])
+    N_end = int(res.angles.shape[0])
+    osum = np.zeros(N_end)
+    n_phys = np.zeros(N_end, dtype=int)
+    n_neg = 0; min_neg = 0.0; n_skip_pts = 0
+    max_grad = 0.0; max_zero = 0.0; n_zero_set = set()
+    for k in range(N_end):
+        f_k = np.asarray(res.f[k], dtype=float)
+        df_k = np.asarray(res.df[k], dtype=float)
+        if (not np.all(np.isfinite(f_k)) or np.min(np.abs(f_k)) < 1e-8
+                or not np.all(np.isfinite(df_k)) or np.min(np.abs(df_k)) < 1e-14):
+            n_skip_pts += 1
+            continue
         try:
-            if hasattr(coordinates, "Vee_hessian_angles"):
-                h_aa = np.asarray(coordinates.Vee_hessian_angles(res.angles[idx], res.f[idx]))
-                if has_radials:
-                    h_rr = np.asarray(coordinates.Vee_hessian_radials(res.angles[idx], res.f[idx]))
-                    h_ar = np.asarray(coordinates.Vee_hessian_angles_radials(
-                        res.angles[idx], res.f[idx]))
-                    H = np.block([[h_aa, h_ar], [h_ar.T, h_rr]])
-                else:
-                    H = h_aa
-            else:
-                raise RuntimeError("Analytical two-electron path has no JAX Hessian")
-
-            H = 0.5 * (H + H.T)
-            eigvals = np.linalg.eigvalsh(H)
-            vib_pos = eigvals[-n_vib:] if len(eigvals) >= n_vib else eigvals
-            vib_pos = vib_pos[vib_pos > 1e-8]
-            omega_sums[idx] = float(np.sum(np.sqrt(vib_pos)))
+            ev, nz, gres, zres, v1, v2 = _epot_point(
+                coordinates, f_k, res.angles[k], df_k, Nel)
         except Exception as exc:
-            omega_sums[idx] = 0.0
-
-    val = _integrate_omega(res, omega_sums)
-    print(f"  [T_ZP] Planar W'inf = {val:.10f}", flush=True)
-    return val
-
-def compute_tzp_local(result, density=None, integrator: str = "simpson") -> float:
-    res = result
-
-    if not hasattr(res, "opt") or not hasattr(res.opt, "coordinates"):
-        raise ValueError("Result object does not expose a coordinate system.")
-
-    coordinates = res.opt.coordinates
-    N_grid_end = res.angles.shape[0]
-    Nel = res.f.shape[1]
-    n_skip = _n_skip_for_nel(Nel)
-
-    omega_sums = np.zeros(N_grid_end)
-    for idx in range(N_grid_end):
-        try:
-            raise RuntimeError("Analytical two-electron path has no JAX Hessian")
-        except Exception as exc:
-            omega_sums[idx] = 0.0
-
-    val = _integrate_omega(res, omega_sums, integrator)
-    print(f"  [T_ZP] Local Hess W'inf = {val:.10f}", flush=True)
-    return val
+            print(f"  [EPOT] Warning at idx={k}: {type(exc).__name__}: {exc}", flush=True)
+            n_skip_pts += 1
+            continue
+        neg = ev[ev < 0.0]
+        if neg.size:
+            n_neg += 1
+            min_neg = min(min_neg, float(neg.min()))
+        osum[k] = float(np.sum(np.sqrt(np.clip(ev, 0.0, None))))
+        n_phys[k] = ev.size
+        n_zero_set.add(nz)
+        max_grad = max(max_grad, gres); max_zero = max(max_zero, zres)
+        if verbose_every and k % verbose_every == 0:
+            print(f"  [EPOT] idx={k:5d} f={np.round(f_k, 4)} "
+                  f"v'={np.round(v1, 5)} v''={np.round(v2, 5)} "
+                  f"omega^2={np.round(ev, 5)}", flush=True)
+    if grid == "Ne":
+        x = np.asarray(res.Ne[:N_end], dtype=float)
+        y = osum
+    elif grid == "r":
+        x = np.asarray(res.r[:N_end], dtype=float)
+        y = 4.0 * np.pi * x**2 * np.asarray(res.rho[:N_end], dtype=float) * osum
+    else:
+        raise ValueError(f"Unknown grid type '{grid}'")
+    I_simp = float(simpson(y, x=x)); I_trap = float(trapezoid(y, x=x))
+    print(f"  [EPOT] Nel={Nel} grid={grid} points={N_end} skipped={n_skip_pts} "
+          f"zero modes projected={sorted(n_zero_set)} "
+          f"physical modes={sorted(set(n_phys[n_phys > 0].tolist()))}", flush=True)
+    print(f"  [EPOT] max |grad E_pot| = {max_grad:.2e}   "
+          f"max |H q_zero| = {max_zero:.2e}", flush=True)
+    print(f"  [EPOT] points with negative eigenvalues: {n_neg} "
+          f"(most negative {min_neg:.3e})", flush=True)
+    print(f"  [EPOT] integral: simpson={I_simp:.10f} trapezoid={I_trap:.10f}", flush=True)
+    print(f"  [EPOT] W'inf (PRA, 1/4) = {0.25 * I_simp:.10f}", flush=True)
+    return 0.25 * I_simp
 
 def compute_tzp_from_result(result, density, nel: int) -> float:
     if nel == 1:
@@ -1072,22 +1127,9 @@ def compute_tzp_from_result(result, density, nel: int) -> float:
 
     res = result
 
-    if nel == 3:
-        print(f"  [T_ZP] Nel=3 -> local Hessian (n_skip={_n_skip_for_nel(3)})", flush=True)
-        val = compute_tzp_local(res, density)
-        return val if (math.isfinite(val) and val > 0) else float("nan")
-    elif nel == 4:
-        n_pts = res.f.shape[0]
-        if n_pts > 1:
-            res = _TruncatedResult(res, n_pts - 1)
-        return compute_tzp_for_planar(res, density)
-    else:
-        n_skip = _n_skip_for_nel(nel)
-        print(f"  [T_ZP] Nel={nel} -> local Hessian (n_skip={n_skip})", flush=True)
-        val = compute_tzp_local(res, density)
-        if math.isfinite(val) and val > 0:
-            return val
-        return float("nan")
+    print(f"  [T_ZP] Nel={nel} -> full E_pot Hessian (Eq. S23)", flush=True)
+    val = compute_tzp_epot(res)
+    return val if (math.isfinite(val) and val > 0) else float("nan")
 
 # -----------------------------------------------------------------------------
 # MAIN RUN FUNCTION
